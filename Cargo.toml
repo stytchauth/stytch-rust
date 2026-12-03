@@ -1,12 +1,13 @@
 [package]
 name = "stytch"
-version = "11.1.1"
+version = "11.1.2"
 edition = "2021"
 license = "MIT"
 description = "Stytch Rust client"
 documentation = "https://stytch.com/docs"
 repository = "https://github.com/stytchauth/stytch-rust"
 categories = ["api-bindings", "authentication", "web-programming"]
+exclude = ["src/testdata"]
 
 [dependencies]
 base64 = "0.22.1"

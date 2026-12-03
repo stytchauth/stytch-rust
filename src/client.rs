@@ -40,7 +40,22 @@ pub struct Jwk {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 struct Jwks {
+    #[serde(deserialize_with = "deserialize_rsa_keys")]
     keys: Vec<Jwk>,
+}
+
+// Keeps only the RSA keys from a JWKS. Other key types are dropped so that one
+// unusable key does not cause the whole JWKS to be rejected.
+fn deserialize_rsa_keys<'de, D>(deserializer: D) -> Result<Vec<Jwk>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw_keys = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw_keys
+        .into_iter()
+        .filter(|key| key["kty"] == "RSA")
+        .filter_map(|key| serde_json::from_value(key).ok())
+        .collect())
 }
 
 impl Client {
@@ -436,5 +451,99 @@ mod tests {
         assert_eq!(first_jwks.keys[0].alg, refreshed_jwks.keys[0].alg);
 
         Ok(())
+    }
+
+    const TEST_PROJECT_ID: &str = "project-test-00000000-0000-0000-0000-000000000000";
+    const TEST_RSA_PRIVATE_KEY_DER: &[u8] = include_bytes!("testdata/test_rsa_key.der");
+    const TEST_RSA_N: &str = "xTfjyatP0P8ME9fpLiyqF-I-r-riE1S4kQWt67jFzxfOGx5H3XqlydEi8V67JwjxJ_Znu9kvULmcywn5ScEocNvUiQo24ALHq-Kp70t4cjEIPhAMBlgP4wWw6Wcb0F-3UW_E98Rxa0z_F12g8cy-KY7oYdrDX0WnRtQwyobZWHFKR-vY2MPjtMaLC7-wj3Mv1LzERjBHQn3MhGjn_7gf3sAVrOQghQwPf1i4G4Hx4Vu-4bC6zPvWeEY0hDRaisEUY1A54YhMLeXOFeiFx8Q-iI98zpUNnVZnV8ynCPxi98c88Fmo879B6ApHn0IwrciDWFrmNlgNxRVpmfAOoq22nw";
+
+    // A JWKS with one RSA key and one ML-DSA-44 (AKP) key, which has no `n` or `e`.
+    fn mixed_jwks_json() -> String {
+        format!(
+            r#"{{"keys": [
+                {{"kty": "RSA", "kid": "rsa-kid", "alg": "RS256", "n": "{TEST_RSA_N}", "e": "AQAB"}},
+                {{"kty": "AKP", "kid": "akp-kid", "alg": "ML-DSA-44", "pub": "AAAA"}}
+            ]}}"#
+        )
+    }
+
+    async fn client_with_jwks(jwks_json: &str) -> crate::Result<Client> {
+        let client = Client::new(TEST_PROJECT_ID, "secret-test-unused")?;
+        let jwks: Jwks = serde_json::from_str(jwks_json).map_err(|_| crate::Error::FetchJwks)?;
+        *client.jwks.lock().await = Some((Instant::now(), jwks));
+        Ok(client)
+    }
+
+    fn sign_rs256(kid: &str) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let claims = serde_json::json!({
+            "aud": [TEST_PROJECT_ID],
+            "iss": format!("stytch.com/{TEST_PROJECT_ID}"),
+            "sub": "m2m-client-test",
+            "iat": now,
+            "exp": now + 300,
+        });
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        header.kid = Some(kid.to_string());
+        let key = jsonwebtoken::EncodingKey::from_rsa_der(TEST_RSA_PRIVATE_KEY_DER);
+        jsonwebtoken::encode(&header, &claims, &key).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_rs256_token_verifies_when_jwks_contains_unknown_key_type() -> crate::Result<()> {
+        let client = client_with_jwks(&mixed_jwks_json()).await?;
+        let token = sign_rs256("rsa-kid");
+
+        let claims = crate::shared::jwt_helpers::authenticate_jwt(&client, &token, None)
+            .await
+            .expect("RS256 token should verify");
+        assert_eq!(claims.reserved_claims["sub"], "m2m-client-test");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_kid_of_unusable_key_is_not_found() -> crate::Result<()> {
+        let client = client_with_jwks(&mixed_jwks_json()).await?;
+
+        match client.fetch_jwk("akp-kid").await {
+            Err(crate::Error::JwkNotFound(kid)) => assert_eq!(kid, "akp-kid"),
+            other => panic!("expected JwkNotFound, got {other:?}"),
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_jwks_with_only_unusable_keys_parses_to_no_keys() -> crate::Result<()> {
+        let jwks_json = r#"{"keys": [
+            {"kty": "AKP", "kid": "akp-kid", "alg": "ML-DSA-44", "pub": "AAAA"},
+            {"kty": "EC", "kid": "ec-kid", "crv": "P-256", "x": "AAAA", "y": "AAAA"}
+        ]}"#;
+        let client = client_with_jwks(jwks_json).await?;
+
+        match client.fetch_jwk("akp-kid").await {
+            Err(crate::Error::JwkNotFound(kid)) => assert_eq!(kid, "akp-kid"),
+            other => panic!("expected JwkNotFound, got {other:?}"),
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_key_without_kty_is_dropped() {
+        let jwks_json = format!(
+            r#"{{"keys": [
+                {{"kty": "RSA", "kid": "rsa-kid", "alg": "RS256", "n": "{TEST_RSA_N}", "e": "AQAB"}},
+                {{"kid": "no-kty-kid", "alg": "RS256", "n": "{TEST_RSA_N}", "e": "AQAB"}}
+            ]}}"#
+        );
+        let jwks: Jwks = serde_json::from_str(&jwks_json).expect("JWKS should parse");
+
+        let kids: Vec<&str> = jwks.keys.iter().map(|key| key.kid.as_str()).collect();
+        assert_eq!(kids, vec!["rsa-kid"]);
     }
 }
