@@ -146,6 +146,7 @@ impl Client {
         Req: Serialize + std::fmt::Debug + std::marker::Send,
         Res: DeserializeOwned + std::fmt::Debug,
     {
+        validate_path(&req.method, &req.path)?;
         let url = self.base_url.join(&req.path)?;
         let req = self.client.request(req.method, url).json(&req.body);
 
@@ -172,6 +173,63 @@ impl Client {
     }
 }
 
+const MAX_DECODE_LAYERS: usize = 5;
+
+fn validate_path(method: &http::Method, path: &str) -> crate::Result<()> {
+    let invalid = || crate::Error::InvalidPath(path.to_string());
+
+    if path
+        .bytes()
+        .any(|b| b == b'\\' || b == b'#' || b.is_ascii_control())
+    {
+        return Err(invalid());
+    }
+
+    let route = if method == http::Method::GET {
+        match path.split_once('?') {
+            Some((route, query)) => {
+                if query.contains(['/', '?']) {
+                    return Err(invalid());
+                }
+                route
+            }
+            None => path,
+        }
+    } else {
+        if path.contains('?') {
+            return Err(invalid());
+        }
+        path
+    };
+
+    if route.split('/').all(segment_is_valid) {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+
+fn segment_is_valid(segment: &str) -> bool {
+    let mut layer: Vec<u8> = segment.as_bytes().to_vec();
+    for _ in 0..MAX_DECODE_LAYERS {
+        if layer == b"." || layer == b".." {
+            return false;
+        }
+        if layer
+            .iter()
+            .any(|b| matches!(b, b'/' | b'\\' | b'?' | b'#'))
+        {
+            return false;
+        }
+        let decoded: Vec<u8> = percent_encoding::percent_decode(&layer).collect();
+        if decoded == layer {
+            return true;
+        }
+        layer = decoded;
+    }
+    false
+}
+
 impl From<reqwest::Error> for crate::Error {
     fn from(err: reqwest::Error) -> crate::Error {
         crate::Error::Other(Box::new(err))
@@ -182,6 +240,162 @@ impl From<reqwest::Error> for crate::Error {
 mod tests {
     use super::*;
     use std::env;
+    use std::io::{Read, Write};
+
+    const MALFORMED_IDS: &[&str] = &[
+        "../x",
+        "..",
+        ".",
+        "a/../b",
+        "%2e%2e",
+        "%2E%2E",
+        "%2e%2e/x",
+        ".%2e",
+        "%252e%252e",
+        "%252e%252e/x",
+        "%25252e%25252e/x",
+        "%25%32%65%25%32%65",
+        "%25%32%65%25%32%65/x",
+        "a%2Fb",
+        "a%252Fb",
+        "a%5Cb",
+        "a%3Fb",
+        "a%23b",
+        "%2525252525252e",
+        "a#b",
+        "a\\b",
+        ".\t.",
+        ".\n.",
+    ];
+
+    #[test]
+    fn rejects_malformed_paths() {
+        for id in MALFORMED_IDS {
+            for method in [http::Method::GET, http::Method::DELETE, http::Method::POST] {
+                let path = format!("/v1/b2b/organizations/{id}/members");
+                assert!(
+                    matches!(
+                        validate_path(&method, &path),
+                        Err(crate::Error::InvalidPath(_))
+                    ),
+                    "expected {method} {path:?} to be rejected"
+                );
+                let path = format!("/v1/b2b/organizations/{id}");
+                assert!(
+                    validate_path(&method, &path).is_err(),
+                    "expected {method} {path:?} to be rejected"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_paths_with_query_strings() {
+        let get = http::Method::GET;
+        assert!(validate_path(&get, "/v1/users/..?a=b").is_err());
+        assert!(validate_path(&get, "/v1/users/%2e%2e?a=b").is_err());
+        assert!(validate_path(&get, "/v1/users/x?a/b").is_err());
+        assert!(validate_path(&get, "/v1/users/x?a=b?c").is_err());
+        assert!(validate_path(&get, "/v1/users/x?a=b#c").is_err());
+        assert!(validate_path(&http::Method::DELETE, "/v1/users/x?a=b").is_err());
+        assert!(validate_path(&http::Method::PUT, "/v1/b2b/scim/o/connections/c?a=b").is_err());
+    }
+
+    #[test]
+    fn allows_normal_paths() {
+        let paths = [
+            "/v1/users/user-test-123",
+            "/v1/b2b/organizations/organization-test-1/members/member-test-2",
+            "/v1/users/a.b",
+            "/v1/users/a%2Eb",
+            "/v1/users/a%20b/x.y",
+            "/v1/users/a%2Bb%40c",
+            "/v1/users/...",
+            "/v1/sessions/jwks/project-test-123",
+        ];
+        for path in paths {
+            for method in [http::Method::GET, http::Method::DELETE, http::Method::POST] {
+                assert!(
+                    validate_path(&method, path).is_ok(),
+                    "expected {method} {path:?} to be allowed"
+                );
+            }
+        }
+        let get = http::Method::GET;
+        assert!(validate_path(&get, "/v1/users/user-test-123?user_id=user-test-123").is_ok());
+        assert!(validate_path(&get, "/v1/users/user-test-123?a=..%2F..%2Fb").is_ok());
+        assert!(validate_path(&get, "/v1/b2b/sessions?organization_id=o&member_id=m").is_ok());
+    }
+
+    fn local_server() -> (reqwest::Url, std::sync::mpsc::Receiver<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let line = head.lines().next().unwrap_or_default().to_string();
+                let _ = tx.send(line);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
+            }
+        });
+        let url = reqwest::Url::parse(&format!("http://{addr}/")).unwrap();
+        (url, rx)
+    }
+
+    #[tokio::test]
+    async fn generated_endpoints_do_not_send_malformed_paths() {
+        let (base_url, rx) = local_server();
+        let client =
+            Client::new_with_base_url("project-test-1", "secret", base_url, Vertical::Consumer)
+                .unwrap();
+        let users = crate::consumer::users::Users::new(client.clone());
+
+        for id in ["..", ".", "%2e%2e", "../x"] {
+            let res = users
+                .delete(crate::consumer::users::DeleteRequest {
+                    user_id: id.to_string(),
+                })
+                .await;
+            assert!(
+                matches!(res, Err(crate::Error::InvalidPath(_))),
+                "delete {id:?}: {res:?}"
+            );
+            let res = users
+                .get(crate::consumer::users::GetRequest {
+                    user_id: id.to_string(),
+                })
+                .await;
+            assert!(
+                matches!(res, Err(crate::Error::InvalidPath(_))),
+                "get {id:?}: {res:?}"
+            );
+        }
+        let members = crate::b2b::organizations_members::Members::new(client.clone());
+        let res = members
+            .delete(crate::b2b::organizations_members::DeleteRequest {
+                organization_id: "org-x".to_string(),
+                member_id: "..".to_string(),
+            })
+            .await;
+        assert!(matches!(res, Err(crate::Error::InvalidPath(_))), "{res:?}");
+        assert!(rx.try_recv().is_err(), "a malformed request was sent");
+
+        let _ = users
+            .delete(crate::consumer::users::DeleteRequest {
+                user_id: "user-test-123".to_string(),
+            })
+            .await;
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "DELETE /v1/users/user%2Dtest%2D123 HTTP/1.1"
+        );
+    }
 
     #[tokio::test]
     async fn test_jwks_refreshes_after_300_seconds() -> crate::Result<()> {

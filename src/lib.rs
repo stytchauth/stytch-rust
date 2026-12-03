@@ -12,6 +12,9 @@ pub enum Error {
     #[error(transparent)]
     InvalidUrl(#[from] url::ParseError),
 
+    #[error("Invalid request path: {0:?}")]
+    InvalidPath(String),
+
     #[error("Failed to fetch JWKS")]
     FetchJwks,
 
