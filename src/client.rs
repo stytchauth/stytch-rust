@@ -131,6 +131,11 @@ impl Client {
         Ok(new_jwks)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn seed_jwks_for_test(&self, keys: Vec<Jwk>) {
+        *self.jwks.lock().await = Some((Instant::now(), Jwks { keys }));
+    }
+
     pub async fn fetch_jwk(&self, kid: &str) -> crate::Result<Jwk> {
         let jwks = self.fetch_jwks().await?;
         let jwk = jwks

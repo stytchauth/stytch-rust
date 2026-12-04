@@ -19,6 +19,9 @@ pub enum JWTError {
     #[error("Payload format invalid")]
     PayloadFormat,
 
+    #[error("JWT is a session token, not an M2M token")]
+    NotM2MToken,
+
     #[error(transparent)]
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
 }

@@ -238,6 +238,13 @@ impl M2M {
         )
         .await?;
 
+        if generic_claims
+            .untyped_claims
+            .contains_key("https://stytch.com/session")
+        {
+            return Err(JWTError::NotM2MToken.into());
+        }
+
         let scope_value = generic_claims
             .untyped_claims
             .get(_scope_claim)
