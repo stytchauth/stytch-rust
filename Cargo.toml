@@ -1,7 +1,8 @@
 [package]
 name = "stytch"
-version = "11.1.2"
+version = "12.0.0"
 edition = "2021"
+rust-version = "1.88"
 license = "MIT"
 description = "Stytch Rust client"
 documentation = "https://stytch.com/docs"

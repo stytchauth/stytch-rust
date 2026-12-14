@@ -4,14 +4,14 @@ The Stytch Rust library makes it easy to use the Stytch user infrastructure API 
 
 It pairs well with the Stytch [Web SDK](https://www.npmjs.com/package/@stytch/vanilla-js) or your own custom authentication flow.
 
-The minimum supported Rust version (MSRV) of this library is Rust 1.70.
+The minimum supported Rust version (MSRV) of this library is Rust 1.88.
 
 ## Install
 
 Use `cargo add stytch` to add this to your `Cargo.toml`:
 
 ```toml
-stytch = "10.3"
+stytch = "12.0"
 ```
 
 ## Usage
@@ -164,7 +164,7 @@ The library supports different TLS backends for HTTPS connections:
 To use native-tls instead of the default:
 
 ```toml
-stytch = { version = "10.3", default-features = false, features = ["native-tls"] }
+stytch = { version = "12.0", default-features = false, features = ["native-tls"] }
 ```
 
 **Note:** The default TLS backend changed from `native-tls` to `rustls` in version 10.0. See the migration guide below if upgrading from v9.x.
@@ -176,8 +176,25 @@ certificates to the client instead of adding system root certificates if desired
 To use this feature simply include `stytch` to following way:
 
 ```toml
-stytch = { version = "10.3", features = ["webpki-root-certs"] }
+stytch = { version = "12.0", features = ["webpki-root-certs"] }
 ```
+
+## Migrating from v11.x to v12.0
+
+Version 12.0 verifies ML-DSA-44 signed M2M access tokens locally, alongside RS256. Stytch signs
+access tokens with ML-DSA-44 (`alg: "ML-DSA-44"`, RFC 9964) when post-quantum signing is turned on
+for a project. `client.m2m.authenticate_token` accepts both kinds, and the claim checks (`aud`,
+`iss`, `exp` and `max_token_age_seconds`) are the same for each. No code changes are needed.
+
+### Breaking Changes
+
+- **MSRV:** Cargo.toml now declares `rust-version = "1.88"`, the minimum for `jsonwebtoken` 10.4, which is now also the minimum `jsonwebtoken` version.
+- **New direct dependency:** `aws-lc-rs` 1.19 or later, which has ML-DSA support. It was already in
+  the dependency tree, since `jsonwebtoken` uses it for RS256.
+- **Behavior:** an ML-DSA-44 token used to fail with a header decode error, and now verifies if its
+  key is in the project's JWKS.
+
+`Jwk` and `fetch_jwk` are unchanged and still return only RSA keys.
 
 ## Migrating from v9.x to v10.0
 
