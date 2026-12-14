@@ -10,6 +10,7 @@ categories = ["api-bindings", "authentication", "web-programming"]
 exclude = ["src/testdata"]
 
 [dependencies]
+aws-lc-rs = "1.19"
 base64 = "0.22.1"
 chrono = { version = "0.4.22", default-features = false, features = [
 "serde",
@@ -17,7 +18,7 @@ chrono = { version = "0.4.22", default-features = false, features = [
 ] }
 http = "1.1.0"
 http-serde = "2.1.1"
-jsonwebtoken = { version = "10.2", default-features = false, features = [
+jsonwebtoken = { version = "10.4", default-features = false, features = [
 "aws_lc_rs",
 ] }
 percent-encoding = "2.3.2"
