@@ -106,6 +106,8 @@ fn claims_validation(alg: Algorithm, project_id: &str) -> Validation {
     let mut validation = Validation::new(alg);
     validation.set_audience(&[project_id]);
     validation.set_issuer(&[format!("stytch.com/{project_id}")]);
+    validation.set_required_spec_claims(&["exp", "nbf", "aud", "iss"]);
+    validation.validate_nbf = true;
     validation
 }
 
@@ -278,6 +280,7 @@ mod tests {
             Ok(_) => "ok".to_string(),
             Err(JWTError::Decode(e)) => match e.kind() {
                 ErrorKind::ExpiredSignature => "expired".to_string(),
+                ErrorKind::ImmatureSignature => "not_yet_valid".to_string(),
                 ErrorKind::InvalidSignature => "bad_signature".to_string(),
                 ErrorKind::InvalidAudience | ErrorKind::InvalidIssuer => "bad_claims".to_string(),
                 ErrorKind::MissingRequiredClaim(claim) => format!("missing {claim}"),
@@ -460,14 +463,14 @@ mod tests {
                 None,
                 "bad_claims",
             ),
-            ("missing aud", without("aud"), None, "ok"),
+            ("missing aud", without("aud"), None, "missing aud"),
             (
                 "wrong iss",
                 with("iss", json!("stytch.com/other")),
                 None,
                 "bad_claims",
             ),
-            ("missing iss", without("iss"), None, "ok"),
+            ("missing iss", without("iss"), None, "missing iss"),
             ("expired", with("exp", json!(now - 120)), None, "expired"),
             (
                 "expired within leeway",
@@ -480,8 +483,15 @@ mod tests {
                 "nbf in the future",
                 with("nbf", json!(now + 3600)),
                 None,
+                "not_yet_valid",
+            ),
+            (
+                "nbf within leeway",
+                with("nbf", json!(now + 30)),
+                None,
                 "ok",
             ),
+            ("missing nbf", without("nbf"), None, "missing nbf"),
             ("within max age", valid(), Some(60), "ok"),
             (
                 "older than max age",

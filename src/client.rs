@@ -535,6 +535,7 @@ mod tests {
             "iss": format!("stytch.com/{TEST_PROJECT_ID}"),
             "sub": "m2m-client-test",
             "iat": now,
+            "nbf": now,
             "exp": now + 300,
         });
         let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
