@@ -184,7 +184,7 @@ stytch = { version = "12.0", features = ["webpki-root-certs"] }
 Version 12.0 verifies ML-DSA-44 signed M2M access tokens locally, alongside RS256. Stytch signs
 access tokens with ML-DSA-44 (`alg: "ML-DSA-44"`, RFC 9964) when post-quantum signing is turned on
 for a project. `client.m2m.authenticate_token` accepts both kinds, and the claim checks (`aud`,
-`iss`, `exp` and `max_token_age_seconds`) are the same for each. No code changes are needed.
+`iss`, `exp`, `nbf` and `max_token_age_seconds`) are the same for each. No code changes are needed.
 
 ### Breaking Changes
 
@@ -193,6 +193,10 @@ for a project. `client.m2m.authenticate_token` accepts both kinds, and the claim
   the dependency tree, since `jsonwebtoken` uses it for RS256.
 - **Behavior:** an ML-DSA-44 token used to fail with a header decode error, and now verifies if its
   key is in the project's JWKS.
+- **Behavior:** `client.m2m.authenticate_token` now requires the `aud`, `iss`, `exp` and `nbf`
+  claims on every token, RS256 included, and rejects a token whose `nbf` is in the future. Before,
+  only `exp` was required and `nbf` was not checked. Access tokens issued by Stytch carry all four
+  claims, and the Python SDK already requires them.
 
 `Jwk` and `fetch_jwk` are unchanged and still return only RSA keys.
 
