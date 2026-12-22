@@ -1,5 +1,7 @@
+use aws_lc_rs::signature::{ParsedPublicKey, ML_DSA_44};
 use base64::{engine::general_purpose, Engine as _};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -38,24 +40,58 @@ pub struct Jwk {
     pub e: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Clone)]
 struct Jwks {
-    #[serde(deserialize_with = "deserialize_rsa_keys")]
     keys: Vec<Jwk>,
+    mldsa44_keys: HashMap<String, ParsedPublicKey>,
 }
 
-// Keeps only the RSA keys from a JWKS. Other key types are dropped so that one
-// unusable key does not cause the whole JWKS to be rejected.
-fn deserialize_rsa_keys<'de, D>(deserializer: D) -> Result<Vec<Jwk>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let raw_keys = Vec::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(raw_keys
-        .into_iter()
-        .filter(|key| key["kty"] == "RSA")
-        .filter_map(|key| serde_json::from_value(key).ok())
-        .collect())
+// Keeps only the RSA keys and the ML-DSA-44 keys from a JWKS. Other keys are
+// dropped so that one unusable key does not cause the whole JWKS to be rejected.
+impl<'de> Deserialize<'de> for Jwks {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawJwks {
+            keys: Vec<serde_json::Value>,
+        }
+
+        let raw = RawJwks::deserialize(deserializer)?;
+        let mut jwks = Jwks {
+            keys: Vec::new(),
+            mldsa44_keys: HashMap::new(),
+        };
+        for key in raw.keys {
+            match key["kty"].as_str() {
+                Some("RSA") => {
+                    if let Ok(jwk) = serde_json::from_value(key) {
+                        jwks.keys.push(jwk);
+                    }
+                }
+                Some("AKP") => {
+                    if let Some((kid, public_key)) = parse_mldsa44_key(&key) {
+                        jwks.mldsa44_keys.insert(kid, public_key);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(jwks)
+    }
+}
+
+fn parse_mldsa44_key(key: &serde_json::Value) -> Option<(String, ParsedPublicKey)> {
+    if key["alg"] != "ML-DSA-44" {
+        return None;
+    }
+    let kid = key["kid"].as_str()?;
+    let public_key = general_purpose::URL_SAFE_NO_PAD
+        .decode(key["pub"].as_str()?)
+        .ok()?;
+    let public_key = ParsedPublicKey::new(&ML_DSA_44, public_key).ok()?;
+    Some((kid.to_string(), public_key))
 }
 
 impl Client {
@@ -156,6 +192,14 @@ impl Client {
         Ok(jwk.clone())
     }
 
+    pub(crate) async fn fetch_mldsa44_key(&self, kid: &str) -> crate::Result<ParsedPublicKey> {
+        let jwks = self.fetch_jwks().await?;
+        jwks.mldsa44_keys
+            .get(kid)
+            .cloned()
+            .ok_or_else(|| crate::Error::JwkNotFound(kid.to_string()))
+    }
+
     pub async fn send<Req, Res>(&self, req: crate::Request<Req>) -> crate::Result<Res>
     where
         Req: Serialize + std::fmt::Debug + std::marker::Send,
@@ -243,6 +287,16 @@ fn segment_is_valid(segment: &str) -> bool {
         layer = decoded;
     }
     false
+}
+
+#[cfg(test)]
+impl Client {
+    pub(crate) async fn with_cached_jwks(project_id: &str, jwks_json: &str) -> crate::Result<Self> {
+        let client = Client::new(project_id, "secret-test-unused")?;
+        let jwks: Jwks = serde_json::from_str(jwks_json).map_err(|_| crate::Error::FetchJwks)?;
+        *client.jwks.lock().await = Some((Instant::now(), jwks));
+        Ok(client)
+    }
 }
 
 impl From<reqwest::Error> for crate::Error {
@@ -468,10 +522,7 @@ mod tests {
     }
 
     async fn client_with_jwks(jwks_json: &str) -> crate::Result<Client> {
-        let client = Client::new(TEST_PROJECT_ID, "secret-test-unused")?;
-        let jwks: Jwks = serde_json::from_str(jwks_json).map_err(|_| crate::Error::FetchJwks)?;
-        *client.jwks.lock().await = Some((Instant::now(), jwks));
-        Ok(client)
+        Client::with_cached_jwks(TEST_PROJECT_ID, jwks_json).await
     }
 
     fn sign_rs256(kid: &str) -> String {
@@ -484,6 +535,7 @@ mod tests {
             "iss": format!("stytch.com/{TEST_PROJECT_ID}"),
             "sub": "m2m-client-test",
             "iat": now,
+            "nbf": now,
             "exp": now + 300,
         });
         let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
@@ -545,5 +597,82 @@ mod tests {
 
         let kids: Vec<&str> = jwks.keys.iter().map(|key| key.kid.as_str()).collect();
         assert_eq!(kids, vec!["rsa-kid"]);
+    }
+
+    const FIXTURES: &str = include_str!("testdata/mldsa44_fixtures.json");
+    const FIXTURE_RSA_KID: &str = "jwk-test-rsa-22222222-2222-2222-2222-222222222222";
+    const FIXTURE_AKP_KID: &str = "jwk-test-akp-33333333-3333-3333-3333-333333333333";
+
+    fn fixture_jwks_json() -> String {
+        let fixtures: serde_json::Value = serde_json::from_str(FIXTURES).unwrap();
+        fixtures["jwks"].to_string()
+    }
+
+    #[test]
+    fn test_fixture_jwks_splits_rsa_and_mldsa44_keys() {
+        let jwks: Jwks = serde_json::from_str(&fixture_jwks_json()).expect("JWKS should parse");
+
+        let rsa_kids: Vec<&str> = jwks.keys.iter().map(|key| key.kid.as_str()).collect();
+        assert_eq!(rsa_kids, vec![FIXTURE_RSA_KID]);
+        let mldsa44_kids: Vec<&str> = jwks.mldsa44_keys.keys().map(String::as_str).collect();
+        assert_eq!(mldsa44_kids, vec![FIXTURE_AKP_KID]);
+    }
+
+    #[tokio::test]
+    async fn test_key_tables_do_not_share_kids() -> crate::Result<()> {
+        let client = client_with_jwks(&fixture_jwks_json()).await?;
+
+        assert!(matches!(
+            client.fetch_jwk(FIXTURE_AKP_KID).await,
+            Err(crate::Error::JwkNotFound(_))
+        ));
+        assert!(matches!(
+            client.fetch_mldsa44_key(FIXTURE_RSA_KID).await,
+            Err(crate::Error::JwkNotFound(_))
+        ));
+        assert!(client.fetch_jwk(FIXTURE_RSA_KID).await.is_ok());
+        assert!(client.fetch_mldsa44_key(FIXTURE_AKP_KID).await.is_ok());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_unusable_akp_keys_are_dropped() {
+        let fixtures: serde_json::Value = serde_json::from_str(FIXTURES).unwrap();
+        let good = fixtures["jwks"]["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|key| key["kid"] == FIXTURE_AKP_KID)
+            .unwrap()
+            .clone();
+        let good_pub = good["pub"].as_str().unwrap();
+
+        let mut wrong_alg = good.clone();
+        wrong_alg["kid"] = "wrong-alg".into();
+        wrong_alg["alg"] = "ML-DSA-65".into();
+        let mut no_alg = good.clone();
+        no_alg["kid"] = "no-alg".into();
+        no_alg.as_object_mut().unwrap().remove("alg");
+        let mut short_pub = good.clone();
+        short_pub["kid"] = "short-pub".into();
+        short_pub["pub"] = good_pub[..good_pub.len() - 4].into();
+        let mut padded_pub = good.clone();
+        padded_pub["kid"] = "padded-pub".into();
+        padded_pub["pub"] = format!("{good_pub}==").into();
+        let mut no_pub = good.clone();
+        no_pub["kid"] = "no-pub".into();
+        no_pub.as_object_mut().unwrap().remove("pub");
+        let mut no_kid = good.clone();
+        no_kid.as_object_mut().unwrap().remove("kid");
+
+        let jwks_json = serde_json::json!({
+            "keys": [good, wrong_alg, no_alg, short_pub, padded_pub, no_pub, no_kid]
+        });
+        let jwks: Jwks = serde_json::from_value(jwks_json).expect("JWKS should parse");
+
+        let mldsa44_kids: Vec<&str> = jwks.mldsa44_keys.keys().map(String::as_str).collect();
+        assert_eq!(mldsa44_kids, vec![FIXTURE_AKP_KID]);
+        assert!(jwks.keys.is_empty());
     }
 }
